@@ -34,8 +34,13 @@ type ServiceEmitInfo struct {
 	GoPackage       string // Go package name for the output file
 	GoImportPath    string // Go import path for the output file
 	GenerateConnect bool   // If true, generate ConnectRPC forwarding
+	// ConnectImportPath is the Go import path for the generated ConnectRPC
+	// package (e.g., "github.com/example/gen/healthcare/v1/healthcarev1connect").
+	// If empty, defaults to GoImportPath + "/" + GoPackage + "connect" (when
+	// GoPackage is set).
+	ConnectImportPath string
 	// ConnectClientType is the name of the ConnectRPC client interface.
-	// If empty, defaults to ServiceName + "ServiceClient".
+	// If empty, defaults to ServiceName + "Client".
 	ConnectClientType string
 }
 

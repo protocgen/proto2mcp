@@ -6,8 +6,11 @@ import (
 	"strings"
 
 	"google.golang.org/protobuf/compiler/protogen"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 // MCP tool name constraints per specification.
@@ -69,11 +72,111 @@ const (
 	extFieldOptions protoreflect.FieldNumber = 1182
 )
 
+// mcpOptionsPackage is the protobuf package defining proto2mcp custom options.
+const mcpOptionsPackage protoreflect.FullName = "protocgen.mcp.v1"
+
+// buildExtensionTypes builds a protoregistry.Types containing all
+// protocgen.mcp.v1 extension descriptors present in the plugin's file set.
+// This allows decoding custom MCP options (1179–1182) that remain in unknown
+// fields because protogen unmarshals CodeGeneratorRequest before the plugin
+// callback runs.
+func buildExtensionTypes(plugin *protogen.Plugin) *protoregistry.Types {
+	extTypes := new(protoregistry.Types)
+	for _, f := range plugin.Files {
+		registerMCPExtensions(extTypes, f.Desc)
+	}
+	return extTypes
+}
+
+// buildExtensionTypesFromFile builds a protoregistry.Types containing all
+// protocgen.mcp.v1 extension descriptors reachable from a single file's imports.
+func buildExtensionTypesFromFile(file *protogen.File) *protoregistry.Types {
+	extTypes := new(protoregistry.Types)
+	visited := make(map[string]bool)
+	var walk func(fd protoreflect.FileDescriptor)
+	walk = func(fd protoreflect.FileDescriptor) {
+		if visited[fd.Path()] {
+			return
+		}
+		visited[fd.Path()] = true
+		registerMCPExtensions(extTypes, fd)
+		imports := fd.Imports()
+		for i := 0; i < imports.Len(); i++ {
+			walk(imports.Get(i).FileDescriptor)
+		}
+	}
+	walk(file.Desc)
+	return extTypes
+}
+
+func registerMCPExtensions(extTypes *protoregistry.Types, fd protoreflect.FileDescriptor) {
+	if fd.Package() != mcpOptionsPackage {
+		return
+	}
+	exts := fd.Extensions()
+	for i := 0; i < exts.Len(); i++ {
+		_ = extTypes.RegisterExtension(dynamicpb.NewExtensionType(exts.Get(i)))
+	}
+}
+
+// getExtensionMessage extracts the message value for the given extension field
+// number from a descriptor options message. It first inspects already-resolved
+// extension fields, and falls back to decoding unknown wire bytes with extTypes
+// when the extension was not registered in protoregistry.GlobalTypes.
+func getExtensionMessage(opts protoreflect.ProtoMessage, extNum protoreflect.FieldNumber, extTypes *protoregistry.Types) protoreflect.Message {
+	if opts == nil {
+		return nil
+	}
+
+	var found protoreflect.Message
+	opts.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.IsExtension() && fd.Number() == extNum {
+			found = v.Message()
+			return false
+		}
+		return true
+	})
+	if found != nil {
+		return found
+	}
+
+	if extTypes == nil {
+		return nil
+	}
+	raw := opts.ProtoReflect().GetUnknown()
+	if len(raw) == 0 {
+		return nil
+	}
+
+	fresh := opts.ProtoReflect().New()
+	unmarshalOpts := proto.UnmarshalOptions{
+		Resolver:       extTypes,
+		DiscardUnknown: true,
+		AllowPartial:   true,
+	}
+	if err := unmarshalOpts.Unmarshal(raw, fresh.Interface()); err != nil {
+		return nil
+	}
+
+	fresh.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.IsExtension() && fd.Number() == extNum {
+			found = v.Message()
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 // ExtractFile processes a single protogen.File into a FileIR.
 // It walks all services and methods, reads MCP annotations,
 // and produces the intermediate representation.
 func ExtractFile(file *protogen.File) (*FileIR, error) {
-	fOpts := readFileOptions(file)
+	return extractFile(file, buildExtensionTypesFromFile(file))
+}
+
+func extractFile(file *protogen.File, extTypes *protoregistry.Types) (*FileIR, error) {
+	fOpts := readFileOptions(file, extTypes)
 	if fOpts != nil && fOpts.Skip {
 		return &FileIR{
 			FileName: file.Desc.Path(),
@@ -91,13 +194,13 @@ func ExtractFile(file *protogen.File) (*FileIR, error) {
 	}
 
 	for _, svc := range file.Services {
-		svcOpts := readServiceOptions(svc)
+		svcOpts := readServiceOptions(svc, extTypes)
 		prefix := ""
 		if svcOpts != nil && svcOpts.ToolNamePrefix != "" {
 			prefix = svcOpts.ToolNamePrefix
 		}
 
-		svcIR := extractService(svc, prefix)
+		svcIR := extractService(svc, prefix, extTypes)
 
 		// If description is empty or overridden by options
 		if svcOpts != nil && svcOpts.Description != "" {
@@ -130,7 +233,7 @@ func ExtractFile(file *protogen.File) (*FileIR, error) {
 	return ir, nil
 }
 
-func extractService(svc *protogen.Service, svcPrefix string) *ServiceIR {
+func extractService(svc *protogen.Service, svcPrefix string, extTypes *protoregistry.Types) *ServiceIR {
 	svcIR := &ServiceIR{
 		Name:        svc.GoName,
 		FullName:    string(svc.Desc.FullName()),
@@ -138,7 +241,7 @@ func extractService(svc *protogen.Service, svcPrefix string) *ServiceIR {
 	}
 
 	for _, method := range svc.Methods {
-		toolIR := extractMethod(method, svc.GoName, svcPrefix)
+		toolIR := extractMethod(method, svc.GoName, svcPrefix, extTypes)
 		if toolIR != nil {
 			svcIR.Tools = append(svcIR.Tools, *toolIR)
 		}
@@ -147,8 +250,8 @@ func extractService(svc *protogen.Service, svcPrefix string) *ServiceIR {
 	return svcIR
 }
 
-func extractMethod(method *protogen.Method, svcName, svcPrefix string) *ToolIR {
-	mOpts := readMethodOptions(method)
+func extractMethod(method *protogen.Method, svcName, svcPrefix string, extTypes *protoregistry.Types) *ToolIR {
+	mOpts := readMethodOptions(method, extTypes)
 	if mOpts != nil && mOpts.Skip {
 		return nil
 	}
@@ -241,7 +344,7 @@ func extractMethod(method *protogen.Method, svcName, svcPrefix string) *ToolIR {
 
 		// Extract resource keys from field annotations.
 		tool.ResourceKeys, tool.Warnings = extractResourceKeys(
-			method.Input, toolName, tool.Warnings,
+			method.Input, toolName, tool.Warnings, extTypes,
 		)
 	}
 
@@ -272,66 +375,58 @@ type fileOptions struct {
 	Prompts []PromptIR
 }
 
-func readMethodOptions(method *protogen.Method) *methodOptions {
-	opts := method.Desc.Options()
-	if opts == nil {
+func readMethodOptions(method *protogen.Method, extTypes *protoregistry.Types) *methodOptions {
+	msg := getExtensionMessage(method.Desc.Options(), extMethodOptions, extTypes)
+	if msg == nil {
 		return nil
 	}
 
-	var mOpts *methodOptions
-	opts.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-		if fd.IsExtension() && fd.Number() == extMethodOptions {
-			mOpts = &methodOptions{}
-			msg := v.Message()
-			msg.Range(func(subFd protoreflect.FieldDescriptor, subV protoreflect.Value) bool {
-				switch subFd.Number() {
-				case 1:
-					mOpts.ToolName = subV.String()
-				case 2:
-					mOpts.Description = subV.String()
-				case 3:
-					mOpts.Skip = subV.Bool()
-				case 4:
-					mOpts.Resource = subV.Bool()
-				case 5:
-					mOpts.ResourceURITemplate = subV.String()
-				case 6:
-					mOpts.ReadOnly = subV.Bool()
-				case 7:
-					mOpts.Destructive = subV.Bool()
-				case 8:
-					mOpts.Version = int32(subV.Int())
-				case 9:
-					mOpts.IsDeprecated = subV.Bool()
-				case 15: // MacroDefinition message
-					macroMsg := subV.Message()
-					macroMsg.Range(func(macroFd protoreflect.FieldDescriptor, macroV protoreflect.Value) bool {
-						switch macroFd.Number() {
-						case 1: // repeated MacroStep steps
-							stepList := macroV.List()
-							for i := 0; i < stepList.Len(); i++ {
-								stepMsg := stepList.Get(i).Message()
-								step := ToolRef{}
-								stepMsg.Range(func(stepFd protoreflect.FieldDescriptor, stepV protoreflect.Value) bool {
-									switch stepFd.Number() {
-									case 1: // tool name
-										step.ToolName = stepV.String()
-									case 2: // parallel
-										step.Parallel = stepV.Bool()
-									case 3: // output_key
-										step.OutputKey = stepV.String()
-									}
-									return true
-								})
-								mOpts.Steps = append(mOpts.Steps, step)
+	mOpts := &methodOptions{}
+	msg.Range(func(subFd protoreflect.FieldDescriptor, subV protoreflect.Value) bool {
+		switch subFd.Number() {
+		case 1:
+			mOpts.ToolName = subV.String()
+		case 2:
+			mOpts.Description = subV.String()
+		case 3:
+			mOpts.Skip = subV.Bool()
+		case 4:
+			mOpts.Resource = subV.Bool()
+		case 5:
+			mOpts.ResourceURITemplate = subV.String()
+		case 6:
+			mOpts.ReadOnly = subV.Bool()
+		case 7:
+			mOpts.Destructive = subV.Bool()
+		case 8:
+			mOpts.Version = int32(subV.Int())
+		case 9:
+			mOpts.IsDeprecated = subV.Bool()
+		case 15: // MacroDefinition message
+			macroMsg := subV.Message()
+			macroMsg.Range(func(macroFd protoreflect.FieldDescriptor, macroV protoreflect.Value) bool {
+				switch macroFd.Number() {
+				case 1: // repeated MacroStep steps
+					stepList := macroV.List()
+					for i := 0; i < stepList.Len(); i++ {
+						stepMsg := stepList.Get(i).Message()
+						step := ToolRef{}
+						stepMsg.Range(func(stepFd protoreflect.FieldDescriptor, stepV protoreflect.Value) bool {
+							switch stepFd.Number() {
+							case 1: // tool name
+								step.ToolName = stepV.String()
+							case 2: // parallel
+								step.Parallel = stepV.Bool()
+							case 3: // output_key
+								step.OutputKey = stepV.String()
 							}
-						}
-						return true
-					})
+							return true
+						})
+						mOpts.Steps = append(mOpts.Steps, step)
+					}
 				}
 				return true
 			})
-			return false // stop iterating fields
 		}
 		return true
 	})
@@ -339,29 +434,21 @@ func readMethodOptions(method *protogen.Method) *methodOptions {
 	return mOpts
 }
 
-func readServiceOptions(svc *protogen.Service) *serviceOptions {
-	opts := svc.Desc.Options()
-	if opts == nil {
+func readServiceOptions(svc *protogen.Service, extTypes *protoregistry.Types) *serviceOptions {
+	msg := getExtensionMessage(svc.Desc.Options(), extServiceOptions, extTypes)
+	if msg == nil {
 		return nil
 	}
 
-	var sOpts *serviceOptions
-	opts.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-		if fd.IsExtension() && fd.Number() == extServiceOptions {
-			sOpts = &serviceOptions{}
-			msg := v.Message()
-			msg.Range(func(subFd protoreflect.FieldDescriptor, subV protoreflect.Value) bool {
-				switch subFd.Number() {
-				case 1:
-					sOpts.ToolNamePrefix = subV.String()
-				case 2:
-					sOpts.Description = subV.String()
-				case 3:
-					sOpts.GenerateConnect = subV.Bool()
-				}
-				return true
-			})
-			return false
+	sOpts := &serviceOptions{}
+	msg.Range(func(subFd protoreflect.FieldDescriptor, subV protoreflect.Value) bool {
+		switch subFd.Number() {
+		case 1:
+			sOpts.ToolNamePrefix = subV.String()
+		case 2:
+			sOpts.Description = subV.String()
+		case 3:
+			sOpts.GenerateConnect = subV.Bool()
 		}
 		return true
 	})
@@ -369,64 +456,56 @@ func readServiceOptions(svc *protogen.Service) *serviceOptions {
 	return sOpts
 }
 
-func readFileOptions(file *protogen.File) *fileOptions {
-	opts := file.Desc.Options()
-	if opts == nil {
+func readFileOptions(file *protogen.File, extTypes *protoregistry.Types) *fileOptions {
+	msg := getExtensionMessage(file.Desc.Options(), extFileOptions, extTypes)
+	if msg == nil {
 		return nil
 	}
 
-	var fOpts *fileOptions
-	opts.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-		if fd.IsExtension() && fd.Number() == extFileOptions {
-			fOpts = &fileOptions{}
-			msg := v.Message()
-			msg.Range(func(subFd protoreflect.FieldDescriptor, subV protoreflect.Value) bool {
-				switch subFd.Number() {
-				case 1:
-					fOpts.Skip = subV.Bool()
-				case 10:
-					list := subV.List()
-					for i := 0; i < list.Len(); i++ {
-						item := list.Get(i).Message()
-						var p PromptIR
-						item.Range(func(pFd protoreflect.FieldDescriptor, pV protoreflect.Value) bool {
-							switch pFd.Number() {
-							case 1:
-								p.Name = pV.String()
-							case 2:
-								p.Description = pV.String()
-							case 3:
-								tList := pV.List()
-								for j := 0; j < tList.Len(); j++ {
-									p.Tools = append(p.Tools, tList.Get(j).String())
+	fOpts := &fileOptions{}
+	msg.Range(func(subFd protoreflect.FieldDescriptor, subV protoreflect.Value) bool {
+		switch subFd.Number() {
+		case 1:
+			fOpts.Skip = subV.Bool()
+		case 10:
+			list := subV.List()
+			for i := 0; i < list.Len(); i++ {
+				item := list.Get(i).Message()
+				var p PromptIR
+				item.Range(func(pFd protoreflect.FieldDescriptor, pV protoreflect.Value) bool {
+					switch pFd.Number() {
+					case 1:
+						p.Name = pV.String()
+					case 2:
+						p.Description = pV.String()
+					case 3:
+						tList := pV.List()
+						for j := 0; j < tList.Len(); j++ {
+							p.Tools = append(p.Tools, tList.Get(j).String())
+						}
+					case 4:
+						aList := pV.List()
+						for j := 0; j < aList.Len(); j++ {
+							argItem := aList.Get(j).Message()
+							var arg PromptArgIR
+							argItem.Range(func(aFd protoreflect.FieldDescriptor, aV protoreflect.Value) bool {
+								switch aFd.Number() {
+								case 1:
+									arg.Name = aV.String()
+								case 2:
+									arg.Description = aV.String()
+								case 3:
+									arg.Required = aV.Bool()
 								}
-							case 4:
-								aList := pV.List()
-								for j := 0; j < aList.Len(); j++ {
-									argItem := aList.Get(j).Message()
-									var arg PromptArgIR
-									argItem.Range(func(aFd protoreflect.FieldDescriptor, aV protoreflect.Value) bool {
-										switch aFd.Number() {
-										case 1:
-											arg.Name = aV.String()
-										case 2:
-											arg.Description = aV.String()
-										case 3:
-											arg.Required = aV.Bool()
-										}
-										return true
-									})
-									p.Arguments = append(p.Arguments, arg)
-								}
-							}
-							return true
-						})
-						fOpts.Prompts = append(fOpts.Prompts, p)
+								return true
+							})
+							p.Arguments = append(p.Arguments, arg)
+						}
 					}
-				}
-				return true
-			})
-			return false
+					return true
+				})
+				fOpts.Prompts = append(fOpts.Prompts, p)
+			}
 		}
 		return true
 	})
@@ -437,25 +516,18 @@ func readFileOptions(file *protogen.File) *fileOptions {
 // extractResourceKeys walks the fields of the input message and returns
 // the JSON (proto) names of fields annotated with resource_key = true.
 // Non-string fields annotated with resource_key generate a linter warning.
-func extractResourceKeys(msg *protogen.Message, toolName string, warnings []Warning) ([]string, []Warning) {
+func extractResourceKeys(msg *protogen.Message, toolName string, warnings []Warning, extTypes *protoregistry.Types) ([]string, []Warning) {
 	var keys []string
 	for _, field := range msg.Fields {
-		opts := field.Desc.Options()
-		if opts == nil {
+		subMsg := getExtensionMessage(field.Desc.Options(), extFieldOptions, extTypes)
+		if subMsg == nil {
 			continue
 		}
 
 		var isResourceKey bool
-		opts.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-			if fd.IsExtension() && fd.Number() == extFieldOptions {
-				subMsg := v.Message()
-				subMsg.Range(func(subFd protoreflect.FieldDescriptor, subV protoreflect.Value) bool {
-					if subFd.Number() == 1 { // resource_key
-						isResourceKey = subV.Bool()
-					}
-					return true
-				})
-				return false
+		subMsg.Range(func(subFd protoreflect.FieldDescriptor, subV protoreflect.Value) bool {
+			if subFd.Number() == 1 { // resource_key
+				isResourceKey = subV.Bool()
 			}
 			return true
 		})

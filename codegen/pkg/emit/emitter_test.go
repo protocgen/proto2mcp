@@ -174,8 +174,23 @@ func TestGenerateFile_WithConnect(t *testing.T) {
 	if !strings.Contains(output, "PatientServiceForwardToConnect") {
 		t.Error("expected ConnectRPC forwarder when GenerateConnect is true")
 	}
-	if !strings.Contains(output, "PatientServiceServiceClient") {
-		t.Error("expected Connect client interface type")
+	if !strings.Contains(output, `myappv1connect "github.com/myapp/gen/myapp/v1/myappv1connect"`) {
+		t.Errorf("expected Connect client package import, got:\n%s", output)
+	}
+	if !strings.Contains(output, "myappv1connect.PatientServiceClient") {
+		t.Errorf("expected Connect client interface type myappv1connect.PatientServiceClient, got:\n%s", output)
+	}
+	if strings.Contains(output, "PatientServiceServiceClient") {
+		t.Errorf("did not expect legacy PatientServiceServiceClient type, got:\n%s", output)
+	}
+	if !strings.Contains(output, "opts ...mcpruntime.Option") {
+		t.Errorf("expected forwarder constructor to accept opts ...mcpruntime.Option, got:\n%s", output)
+	}
+	if !strings.Contains(output, "cfg.HeaderAllowlist()") {
+		t.Errorf("expected forwarder to honor cfg.HeaderAllowlist(), got:\n%s", output)
+	}
+	if !strings.Contains(output, "mcpruntime.FilterHeaders(headers, f.headerAllowlist)") {
+		t.Errorf("expected FilterHeaders to use f.headerAllowlist, got:\n%s", output)
 	}
 }
 
