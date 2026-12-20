@@ -10,12 +10,13 @@ import (
 // FromPlugin extracts FileIR from a protogen.Plugin.
 // This is the primary entry point for the protoc plugin.
 func FromPlugin(plugin *protogen.Plugin) ([]FileIR, error) {
+	extTypes := buildExtensionTypes(plugin)
 	var results []FileIR
 	for _, f := range plugin.Files {
 		if !f.Generate {
 			continue
 		}
-		fileIR, err := ExtractFile(f)
+		fileIR, err := extractFile(f, extTypes)
 		if err != nil {
 			return nil, fmt.Errorf("extracting %s: %w", f.Desc.Path(), err)
 		}
